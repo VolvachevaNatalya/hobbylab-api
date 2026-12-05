@@ -4,7 +4,7 @@ import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -47,6 +47,19 @@ _jwks_lock = threading.Lock()
 APPLE_JWKS_URL = "https://appleid.apple.com/auth/keys"
 APPLE_ISSUER = "https://appleid.apple.com"
 APPLE_CLIENT_ID = "il.co.hobbylab.app"
+
+# Facebook JWKS cache: keyed by kid, 1-hour TTL.
+_fb_jwks_cache: Dict[str, dict] = {}
+_fb_jwks_fetched_at: float = 0.0
+_fb_jwks_last_force_refresh: float = 0.0  # rate-limit force-refreshes
+_fb_jwks_lock = threading.Lock()
+
+FACEBOOK_JWKS_URL = "https://www.facebook.com/.well-known/oauth/openid/jwks/"
+FACEBOOK_ISSUER = "https://www.facebook.com"
+_FB_JWKS_MIN_FORCE_REFRESH_INTERVAL = 60.0  # prevent JWKS flooding via crafted kid values
+
+# TTL for server-issued nonces (Facebook Limited Login).
+_NONCE_TTL = 300.0  # 5 minutes
 
 
 def _get_client_ip(request: Request) -> str:
@@ -143,6 +156,119 @@ def _get_apple_public_key(kid: str) -> dict:
     return keys[kid]
 
 
+# ── Facebook JWKS cache ────────────────────────────────────────────────────────
+
+def _get_facebook_jwks() -> Dict[str, dict]:
+    """Fetch Facebook JWKS and cache by kid with a 1-hour TTL."""
+    import httpx
+    global _fb_jwks_fetched_at
+
+    with _fb_jwks_lock:
+        now = time.monotonic()
+        if _fb_jwks_cache and (now - _fb_jwks_fetched_at) < _JWKS_TTL:
+            return dict(_fb_jwks_cache)
+
+    try:
+        resp = httpx.get(FACEBOOK_JWKS_URL, timeout=10)
+    except httpx.RequestError as e:
+        logger.warning("facebook_jwks_unreachable | error=%s", e)
+        with _fb_jwks_lock:
+            if _fb_jwks_cache:
+                return dict(_fb_jwks_cache)
+        raise HTTPException(status_code=502, detail="Could not reach Facebook authentication service")
+
+    if resp.status_code != 200:
+        with _fb_jwks_lock:
+            if _fb_jwks_cache:
+                return dict(_fb_jwks_cache)
+        raise HTTPException(status_code=502, detail="Failed to fetch Facebook public keys")
+
+    new_keys = {k["kid"]: k for k in resp.json().get("keys", [])}
+
+    with _fb_jwks_lock:
+        _fb_jwks_cache.clear()
+        _fb_jwks_cache.update(new_keys)
+        _fb_jwks_fetched_at = time.monotonic()
+
+    return new_keys
+
+
+def _get_facebook_public_key(kid: str) -> dict:
+    """Return the Facebook JWK for the given kid; force-refresh once on unknown kid.
+
+    Force-refreshes are rate-limited to _FB_JWKS_MIN_FORCE_REFRESH_INTERVAL seconds
+    to prevent JWKS endpoint flooding via tokens with crafted kid values.
+    """
+    global _fb_jwks_fetched_at, _fb_jwks_last_force_refresh
+    keys = _get_facebook_jwks()
+    if kid in keys:
+        return keys[kid]
+
+    with _fb_jwks_lock:
+        now = time.monotonic()
+        if now - _fb_jwks_last_force_refresh < _FB_JWKS_MIN_FORCE_REFRESH_INTERVAL:
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+        _fb_jwks_fetched_at = 0.0
+        _fb_jwks_last_force_refresh = now
+
+    keys = _get_facebook_jwks()
+    if kid not in keys:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    return keys[kid]
+
+
+# ── Nonce management (Facebook Limited Login) ──────────────────────────────────
+# Nonces are stored in PostgreSQL so they survive worker restarts and are
+# shared across all processes/instances.  Single-use consumption uses
+# SELECT...FOR UPDATE + DELETE to be atomic under concurrent workers.
+
+def _issue_nonce(db: Session) -> str:
+    """Generate a server-issued nonce, persist it in the DB, and return the raw value.
+
+    Uses token_hex (hex-only alphabet) because Facebook's LoginConfiguration
+    rejects nonces containing non-alphanumeric characters such as '-' or '_'.
+    Prunes expired nonces on each call for bounded table size.
+    """
+    import secrets
+    from datetime import datetime, timedelta
+    from app.models.facebook_nonce import FacebookNonce
+
+    nonce = secrets.token_hex(32)  # 64 lowercase hex chars — always alphanumeric
+    expiry = datetime.utcnow() + timedelta(seconds=_NONCE_TTL)
+
+    # Prune expired entries (index on expires_at keeps this fast)
+    db.query(FacebookNonce).filter(FacebookNonce.expires_at < datetime.utcnow()).delete()
+
+    db.add(FacebookNonce(nonce=nonce, expires_at=expiry))
+    db.commit()
+    return nonce
+
+
+def _consume_nonce(db: Session, raw_nonce: str) -> bool:
+    """Atomically consume a nonce. Returns True iff it existed, was unexpired, and not yet used.
+
+    SELECT...FOR UPDATE + DELETE ensures only one worker succeeds for a given nonce,
+    providing multi-instance replay protection.
+    """
+    from datetime import datetime
+    from app.models.facebook_nonce import FacebookNonce
+
+    row = (
+        db.query(FacebookNonce)
+        .filter(
+            FacebookNonce.nonce == raw_nonce,
+            FacebookNonce.expires_at > datetime.utcnow(),
+        )
+        .with_for_update()
+        .first()
+    )
+    if not row:
+        return False
+    db.delete(row)
+    db.commit()
+    return True
+
+
 # ── Token validation helpers ───────────────────────────────────────────────────
 
 def _validate_facebook_token(access_token: str, ip: str = "unknown") -> dict:
@@ -207,6 +333,103 @@ def _validate_facebook_token(access_token: str, ip: str = "unknown") -> dict:
         raise HTTPException(status_code=401, detail="Invalid Facebook access token")
 
     return me_data
+
+
+def _validate_facebook_limited_token(
+    id_token: str,
+    raw_nonce: str,
+    ip: str = "unknown",
+    db: Session = None,
+) -> dict:
+    """Validate a Facebook Limited Login JWT (OIDC, RS256) and return {id, name, email}.
+
+    Validation order:
+      1. Nonce consumed from DB (single-use, multi-instance replay protection)
+      2. JWT header: alg must be RS256, kid must be present
+      3. RS256 signature + iss + aud + exp verified by jose
+      4. sub, nonce claims present and correct (sha256(raw_nonce) == JWT.nonce)
+    """
+    import hashlib
+    from jose import jwt as jose_jwt, JWTError
+
+    if not raw_nonce:
+        raise HTTPException(status_code=400, detail="Nonce is required for Limited Login")
+    if db is None:
+        raise HTTPException(status_code=500, detail="Internal configuration error")
+
+    # 1. Consume nonce atomically — rejects replays and forged nonces
+    if not _consume_nonce(db, raw_nonce):
+        logger.warning("facebook_limited_nonce_invalid | ip=%s", ip)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    app_id = os.getenv("FACEBOOK_APP_ID", "")
+    if not app_id:
+        raise HTTPException(status_code=500, detail="Facebook login not configured on server")
+
+    # 2. Inspect header before trusting any JWKS lookup
+    try:
+        header = jose_jwt.get_unverified_header(id_token)
+    except JWTError as e:
+        logger.warning("facebook_limited_token_invalid_header | ip=%s | error=%s", ip, e)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if header.get("alg") != "RS256":
+        logger.warning("facebook_limited_token_wrong_alg | ip=%s | alg=%s", ip, header.get("alg"))
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    kid = header.get("kid")
+    if not kid:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    public_key = _get_facebook_public_key(kid)
+
+    # 3. Verify RS256 signature, iss (jose rejects missing iss when issuer= is set),
+    #    aud value (jose validates it when present), and exp value (jose validates it
+    #    when present).  jose does NOT reject tokens where aud or exp are absent —
+    #    we add explicit presence checks in step 4.
+    try:
+        claims = jose_jwt.decode(
+            id_token,
+            public_key,
+            algorithms=["RS256"],
+            audience=app_id,
+            issuer=FACEBOOK_ISSUER,
+        )
+    except JWTError as e:
+        logger.warning("facebook_limited_token_validation_failed | ip=%s | error=%s", ip, e)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    # 4. Mandatory claim presence checks.
+    #    jose enforces iss (rejects missing), validates aud/exp values when present,
+    #    but silently accepts tokens where aud or exp claims are entirely absent.
+    #    Facebook Limited Login tokens MUST carry aud and exp; reject if either is missing.
+    if not claims.get("exp"):
+        logger.warning("facebook_limited_token_missing_exp | ip=%s", ip)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if not claims.get("aud"):
+        logger.warning("facebook_limited_token_missing_aud | ip=%s", ip)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    sub = claims.get("sub", "")
+    if not sub:
+        logger.warning("facebook_limited_token_missing_sub | ip=%s", ip)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    token_nonce_claim = claims.get("nonce")
+    if not token_nonce_claim:
+        logger.warning("facebook_limited_token_missing_nonce | ip=%s", ip)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if token_nonce_claim != hashlib.sha256(raw_nonce.encode()).hexdigest():
+        logger.warning("facebook_limited_nonce_mismatch | ip=%s", ip)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    return {
+        "id": sub,
+        "name": claims.get("name", ""),
+        "email": claims.get("email", ""),
+    }
 
 
 def _validate_apple_token(id_token: str, ip: str = "unknown", nonce: str = "") -> dict:
@@ -387,7 +610,12 @@ class GoogleLoginRequest(BaseModel):
 
 
 class FacebookLoginRequest(BaseModel):
-    access_token: str
+    # Classic Login (OAuth 2.0 access token) — backward-compatible default
+    access_token: Optional[str] = None
+    # Limited Login (OIDC JWT, iOS only)
+    token_type: Optional[str] = None  # "classic" | "limited"
+    id_token: Optional[str] = None
+    nonce: Optional[str] = None
 
 
 class AppleLoginRequest(BaseModel):
@@ -459,12 +687,33 @@ def google_login(request: Request, payload: GoogleLoginRequest, db: Session = De
     }
 
 
+@router.get("/auth/facebook-nonce")
+def get_facebook_nonce(request: Request, db: Session = Depends(get_db)):
+    """Issue a server-side nonce for use with Facebook Limited Login.
+
+    Rate-limited via the shared login rate limiter — getting a nonce is a
+    precursor to a login attempt, so the same IP-based limit applies.
+    """
+    _check_login_rate_limit(_get_client_ip(request))
+    return {"nonce": _issue_nonce(db)}
+
+
 @router.post("/auth/facebook-login")
 def facebook_login(request: Request, payload: FacebookLoginRequest, db: Session = Depends(get_db)):
     ip = _get_client_ip(request)
     _check_login_rate_limit(ip)
 
-    data = _validate_facebook_token(payload.access_token, ip)
+    if payload.token_type not in (None, "classic", "limited"):
+        raise HTTPException(status_code=400, detail="Invalid token_type")
+
+    if payload.token_type == "limited":
+        if not payload.id_token or not payload.nonce:
+            raise HTTPException(status_code=400, detail="id_token and nonce are required for Limited Login")
+        data = _validate_facebook_limited_token(payload.id_token, payload.nonce, ip, db)
+    else:
+        if not payload.access_token:
+            raise HTTPException(status_code=400, detail="access_token is required")
+        data = _validate_facebook_token(payload.access_token, ip)
 
     email: str = data.get("email", "")
     name: str = data.get("name") or ""

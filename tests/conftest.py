@@ -67,6 +67,7 @@ import app.models.event_series               # noqa: F401
 import app.models.support_request            # noqa: F401
 import app.models.user_auth_provider         # noqa: F401
 import app.models.device_token               # noqa: F401
+import app.models.facebook_nonce             # noqa: F401
 
 app = FastAPI()
 app.include_router(admin_router)
@@ -125,19 +126,16 @@ def reset_db():
 
 @pytest.fixture(autouse=True)
 def reset_rate_limits():
-    """Clear all in-process rate limit buckets between tests.
-
-    Rate limit dicts are module-level singletons that survive across test
-    functions.  Without this, accumulated counts from earlier tests cause
-    later tests that never set a custom X-Real-IP to get 429 instead of
-    their expected response code.
-    """
-    from app.api.auth import _login_attempts, _refresh_attempts
+    """Clear all in-process rate limit buckets between tests."""
+    from app.api.auth import _login_attempts, _refresh_attempts, _fb_jwks_last_force_refresh
+    import app.api.auth as _auth_mod
     _login_attempts.clear()
     _refresh_attempts.clear()
+    _auth_mod._fb_jwks_last_force_refresh = 0.0
     yield
     _login_attempts.clear()
     _refresh_attempts.clear()
+    _auth_mod._fb_jwks_last_force_refresh = 0.0
 
 
 @pytest.fixture

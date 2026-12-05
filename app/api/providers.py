@@ -133,7 +133,12 @@ def link_google_provider(
 # ── Link Facebook ──────────────────────────────────────────────────────────────
 
 class LinkFacebookRequest(BaseModel):
-    access_token: str
+    # Classic Login (OAuth 2.0 access token) — backward-compatible default
+    access_token: Optional[str] = None
+    # Limited Login (OIDC JWT, iOS only)
+    token_type: Optional[str] = None  # "classic" | "limited"
+    id_token: Optional[str] = None
+    nonce: Optional[str] = None
 
 
 @router.post("/me/auth-providers/facebook")
@@ -143,9 +148,20 @@ def link_facebook_provider(
     db: Session = Depends(get_db),
     _recent: None = Depends(require_recent_auth),
 ):
-    from app.api.auth import _validate_facebook_token
+    from app.api.auth import _validate_facebook_token, _validate_facebook_limited_token
 
-    data = _validate_facebook_token(payload.access_token)
+    if payload.token_type not in (None, "classic", "limited"):
+        raise HTTPException(status_code=400, detail="Invalid token_type")
+
+    if payload.token_type == "limited":
+        if not payload.id_token or not payload.nonce:
+            raise HTTPException(status_code=400, detail="id_token and nonce are required for Limited Login")
+        data = _validate_facebook_limited_token(payload.id_token, payload.nonce, db=db)
+    else:
+        if not payload.access_token:
+            raise HTTPException(status_code=400, detail="access_token is required")
+        data = _validate_facebook_token(payload.access_token)
+
     facebook_id = data.get("id", "")
     provider_email = data.get("email") or None
 
