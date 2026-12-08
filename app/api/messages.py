@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.core.auth import get_current_user
+from app.core.rate_limit import db_check_rate_limit, MESSAGE_RATE_LIMIT, MESSAGE_RATE_WINDOW
 from app.db.dependencies import get_db
 from app.models.conversation import Conversation
 from app.models.message import Message
@@ -36,6 +37,13 @@ def create_message(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    db_check_rate_limit(
+        db,
+        key=f"msg:user:{current_user.id}",
+        limit=MESSAGE_RATE_LIMIT,
+        window=MESSAGE_RATE_WINDOW,
+        detail="Message rate limit exceeded. Please slow down.",
+    )
     conversation = db.query(Conversation).filter(
         Conversation.id == data.conversation_id
     ).first()

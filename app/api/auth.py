@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.auth import decode_refresh_token, get_current_user
+from app.core.rate_limit import db_check_rate_limit
 from app.db.dependencies import get_db
 from app.models.user import User
 from app.models.user_auth_provider import UserAuthProvider
@@ -26,17 +27,67 @@ router = APIRouter()
 _LOGIN_RATE_LIMIT = 10
 _LOGIN_RATE_WINDOW = timedelta(minutes=15)
 
+# Legacy stubs kept for backward compatibility with existing tests that import them.
 _login_attempts: Dict[str, List[datetime]] = defaultdict(list)
 _login_lock = threading.Lock()
 
 # Separate, more lenient rate limiter for POST /auth/refresh.
-# Multiple users behind the same NAT legitimately refresh at the same time
-# when their 60-minute tokens expire simultaneously.
 _REFRESH_RATE_LIMIT = 30
 _REFRESH_RATE_WINDOW = timedelta(minutes=15)
 
+# Legacy stubs.
 _refresh_attempts: Dict[str, List[datetime]] = defaultdict(list)
 _refresh_lock = threading.Lock()
+
+# ── Client-IP extraction ───────────────────────────────────────────────────────
+#
+# TRUST_PROXY_DEPTH (integer, default 0):
+#
+#   0  No proxy between this process and the internet.  Always use the
+#      socket-level peer address (request.client.host).  X-Real-IP and
+#      X-Forwarded-For are ignored — clients cannot spoof their IP.
+#
+#   1  One trusted proxy hop in front of this process (the standard Railway
+#      deployment).  X-Real-IP is used as the authoritative client IP, with
+#      X-Forwarded-For as a fallback.
+#
+#   N  N trusted proxy hops.  X-Real-IP is preferred; if absent,
+#      X-Forwarded-For[-N] is used (the entry added by the N-th-nearest proxy).
+#
+# Why this works on Railway without a stable IP allowlist:
+#   Railway's public HTTP ingress *overwrites* (not appends to) X-Real-IP and
+#   X-Forwarded-For before the request reaches the app container.  A client
+#   sending a forged "X-Real-IP: 1.2.3.4" header will have that value
+#   discarded and replaced by Railway's edge.  Because the header is set at
+#   the network boundary rather than by an IP we enumerate, it remains correct
+#   even as Railway's internal proxy IPs rotate.
+#
+# Trust-boundary limitation:
+#   TRUST_PROXY_DEPTH >= 1 is a *platform trust*: we rely on the deployment
+#   platform to strip or overwrite client-supplied forwarded headers at the
+#   edge.  Setting TRUST_PROXY_DEPTH >= 1 in an environment that exposes
+#   uvicorn directly to the internet (no edge proxy) allows any client to
+#   forge an arbitrary IP and bypass rate limits.  Only set this value when
+#   the deployment platform (Railway, AWS ALB, Cloudflare, etc.) is confirmed
+#   to overwrite these headers at its public ingress.
+#
+# Local development / tests:
+#   Leave TRUST_PROXY_DEPTH unset (defaults to 0) for local uvicorn.
+#   In pytest, conftest.py sets TRUST_PROXY_DEPTH=1 so TestClient requests
+#   that set X-Real-IP are handled identically to production.
+_TRUST_PROXY_DEPTH: int = max(0, int(os.getenv("TRUST_PROXY_DEPTH", "0")))
+
+
+def _warn_if_proxy_depth_zero() -> None:
+    if _TRUST_PROXY_DEPTH == 0:
+        logger.warning(
+            "TRUST_PROXY_DEPTH=0 (default). If this process runs behind a "
+            "reverse proxy (e.g. Railway), all users will share one rate-limit "
+            "bucket until TRUST_PROXY_DEPTH=1 is set in the environment."
+        )
+
+
+_warn_if_proxy_depth_zero()
 
 # Apple JWKS cache: keyed by kid, 1-hour TTL.
 _jwks_cache: Dict[str, dict] = {}
@@ -63,46 +114,61 @@ _NONCE_TTL = 300.0  # 5 minutes
 
 
 def _get_client_ip(request: Request) -> str:
-    real_ip = request.headers.get("X-Real-IP")
+    """Return the best-available client IP for rate limiting.
+
+    TRUST_PROXY_DEPTH=0 (default, local/direct):
+        Returns request.client.host (the socket-level peer address).
+        All forwarded headers are ignored — no spoofing possible.
+
+    TRUST_PROXY_DEPTH >= 1 (Railway and similar platforms):
+        1. X-Real-IP — preferred; Railway's public ingress overwrites this
+           header with the actual client IP, discarding any client-supplied
+           value.  Stable across Railway's internal IP rotation.
+        2. X-Forwarded-For — fallback; take the entry at index [-depth],
+           which is the IP added by the depth-th nearest trusted proxy.
+           Handles both append-style (index math) and overwrite-style
+           (single-entry) proxies correctly.
+        3. request.client.host — final fallback when neither header is set.
+    """
+    if _TRUST_PROXY_DEPTH <= 0:
+        return request.client.host if request.client else "unknown"
+
+    # 1. X-Real-IP: set (not appended) by Railway's public ingress.
+    real_ip = (request.headers.get("X-Real-IP") or "").strip()
     if real_ip:
-        return real_ip.strip()
-    if request.client:
-        return request.client.host
-    return "unknown"
+        return real_ip
+
+    # 2. X-Forwarded-For: proxy appends; take the TRUST_PROXY_DEPTH-th entry
+    #    from the right (the one added by the nearest trusted proxy).
+    xff = request.headers.get("X-Forwarded-For", "")
+    if xff:
+        entries = [e.strip() for e in xff.split(",") if e.strip()]
+        if entries:
+            # Clamp to the leftmost entry when the chain is shorter than depth.
+            idx = max(0, len(entries) - _TRUST_PROXY_DEPTH)
+            return entries[idx]
+
+    return request.client.host if request.client else "unknown"
 
 
-def _check_login_rate_limit(ip: str) -> None:
-    now = datetime.utcnow()
-    cutoff = now - _LOGIN_RATE_WINDOW
-    with _login_lock:
-        recent = [t for t in _login_attempts[ip] if t > cutoff]
-        if len(recent) >= _LOGIN_RATE_LIMIT:
-            oldest = min(recent)
-            retry_after = max(1, int((oldest + _LOGIN_RATE_WINDOW - now).total_seconds()) + 1)
-            raise HTTPException(
-                status_code=429,
-                detail="Too many login attempts. Try again later.",
-                headers={"Retry-After": str(retry_after)},
-            )
-        recent.append(now)
-        _login_attempts[ip] = recent
+def _check_login_rate_limit(ip: str, db: Session) -> None:
+    db_check_rate_limit(
+        db,
+        key=f"login:{ip}",
+        limit=_LOGIN_RATE_LIMIT,
+        window=_LOGIN_RATE_WINDOW,
+        detail="Too many login attempts. Try again later.",
+    )
 
 
-def _check_refresh_rate_limit(ip: str) -> None:
-    now = datetime.utcnow()
-    cutoff = now - _REFRESH_RATE_WINDOW
-    with _refresh_lock:
-        recent = [t for t in _refresh_attempts[ip] if t > cutoff]
-        if len(recent) >= _REFRESH_RATE_LIMIT:
-            oldest = min(recent)
-            retry_after = max(1, int((oldest + _REFRESH_RATE_WINDOW - now).total_seconds()) + 1)
-            raise HTTPException(
-                status_code=429,
-                detail="Too many refresh attempts. Try again later.",
-                headers={"Retry-After": str(retry_after)},
-            )
-        recent.append(now)
-        _refresh_attempts[ip] = recent
+def _check_refresh_rate_limit(ip: str, db: Session) -> None:
+    db_check_rate_limit(
+        db,
+        key=f"refresh:{ip}",
+        limit=_REFRESH_RATE_LIMIT,
+        window=_REFRESH_RATE_WINDOW,
+        detail="Too many refresh attempts. Try again later.",
+    )
 
 
 # ── Apple JWKS cache ───────────────────────────────────────────────────────────
@@ -632,7 +698,7 @@ class RefreshRequest(BaseModel):
 @router.post("/auth/refresh")
 def refresh_tokens(request: Request, payload: RefreshRequest, db: Session = Depends(get_db)):
     """Exchange a valid refresh token for a new access token and rotated refresh token."""
-    _check_refresh_rate_limit(_get_client_ip(request))
+    _check_refresh_rate_limit(_get_client_ip(request), db)
     user = decode_refresh_token(payload.refresh_token, db)
     tv = user.token_version or 0
     return {
@@ -645,7 +711,7 @@ def refresh_tokens(request: Request, payload: RefreshRequest, db: Session = Depe
 @router.post("/auth/google-login")
 def google_login(request: Request, payload: GoogleLoginRequest, db: Session = Depends(get_db)):
     ip = _get_client_ip(request)
-    _check_login_rate_limit(ip)
+    _check_login_rate_limit(ip, db)
 
     from google.oauth2 import id_token as google_id_token
     from google.auth.transport import requests as google_requests
@@ -694,14 +760,14 @@ def get_facebook_nonce(request: Request, db: Session = Depends(get_db)):
     Rate-limited via the shared login rate limiter — getting a nonce is a
     precursor to a login attempt, so the same IP-based limit applies.
     """
-    _check_login_rate_limit(_get_client_ip(request))
+    _check_login_rate_limit(_get_client_ip(request), db)
     return {"nonce": _issue_nonce(db)}
 
 
 @router.post("/auth/facebook-login")
 def facebook_login(request: Request, payload: FacebookLoginRequest, db: Session = Depends(get_db)):
     ip = _get_client_ip(request)
-    _check_login_rate_limit(ip)
+    _check_login_rate_limit(ip, db)
 
     if payload.token_type not in (None, "classic", "limited"):
         raise HTTPException(status_code=400, detail="Invalid token_type")
@@ -735,7 +801,7 @@ def facebook_login(request: Request, payload: FacebookLoginRequest, db: Session 
 @router.post("/auth/apple-login")
 def apple_login(request: Request, payload: AppleLoginRequest, db: Session = Depends(get_db)):
     ip = _get_client_ip(request)
-    _check_login_rate_limit(ip)
+    _check_login_rate_limit(ip, db)
 
     claims = _validate_apple_token(payload.id_token, ip, nonce=payload.nonce)
 

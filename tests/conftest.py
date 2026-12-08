@@ -1,9 +1,14 @@
 import os
 
-# Must be set before any app module is imported so database.py and security.py
-# pick up the values at module-load time.
+# Must be set before any app module is imported so database.py, security.py,
+# and rate_limit.py pick up the values at module-load time.
 os.environ["DATABASE_URL"] = "sqlite://"
 os.environ["JWT_SECRET"] = "pytest-test-secret-key"
+# Trust forwarded headers in tests so TestClient requests that set X-Real-IP
+# are treated identically to requests arriving through Railway's proxy.
+# TRUST_PROXY_DEPTH=1 mirrors the production Railway setting; it must be set
+# before any app module is imported (this file is the first import in conftest).
+os.environ["TRUST_PROXY_DEPTH"] = "1"
 
 import pytest
 from fastapi import FastAPI
@@ -68,6 +73,7 @@ import app.models.support_request            # noqa: F401
 import app.models.user_auth_provider         # noqa: F401
 import app.models.device_token               # noqa: F401
 import app.models.facebook_nonce             # noqa: F401
+import app.models.rate_limit_bucket          # noqa: F401
 
 app = FastAPI()
 app.include_router(admin_router)

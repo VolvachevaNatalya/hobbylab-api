@@ -1,22 +1,20 @@
 """
 Rate-limiting regression tests for social login endpoints.
 
-Google, Facebook, and Apple login share one in-process IP-keyed bucket:
-10 attempts per 15-minute window.
+Google, Facebook, and Apple login share one DB-backed IP-keyed bucket:
+10 attempts per 15-minute window.  Rate-limit state is reset between tests
+by the autouse ``reset_db`` fixture in conftest.py (drop_all / create_all).
+
+IP simulation: conftest.py sets TRUST_PROXY_DEPTH=1 so X-Real-IP headers
+sent by the TestClient are trusted, attributing each request to the declared
+IP rather than the TestClient socket address.
 """
 import pytest
 
-from app.api.auth import _LOGIN_RATE_LIMIT, _login_attempts
+from app.api.auth import _LOGIN_RATE_LIMIT
 
 _IP_A = "203.0.113.10"
 _IP_B = "203.0.113.20"
-
-
-@pytest.fixture(autouse=True)
-def clear_login_rate_limit():
-    _login_attempts.clear()
-    yield
-    _login_attempts.clear()
 
 
 # ── OAuth endpoints share the same bucket ─────────────────────────────────────

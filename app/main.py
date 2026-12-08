@@ -40,6 +40,7 @@ from app.models.event_category import EventCategory  # noqa: F401 – ensures ta
 from app.models.organization_category import OrganizationCategory  # noqa: F401 – ensures table is created
 from app.models.city import City  # noqa: F401 – ensures table is created
 from app.models.event_series import EventSeries  # noqa: F401 – ensures table is created
+from app.models.rate_limit_bucket import RateLimitBucket  # noqa: F401 – ensures table is created
 Base.metadata.create_all(bind=engine)
 
 # Add columns introduced after initial schema creation
