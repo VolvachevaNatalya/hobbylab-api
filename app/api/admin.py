@@ -1,8 +1,10 @@
 import io
 import json
 import os
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy import distinct, func, or_
 from sqlalchemy.orm import Session
 
@@ -87,6 +89,44 @@ def admin_list_users(
         "total":  total,
         "limit":  limit,
         "offset": offset,
+    }
+
+
+class AdminUserAction(BaseModel):
+    action: Literal["block", "unblock"]
+
+
+@router.patch("/users/{user_id}")
+def admin_update_user(
+    user_id: int,
+    payload: AdminUserAction,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_system_admin),
+):
+    target = db.query(User).filter(User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if payload.action == "block":
+        if target.id == current_user.id:
+            raise HTTPException(status_code=400, detail="Cannot block your own account")
+        if target.is_system_admin:
+            raise HTTPException(status_code=400, detail="Cannot block a system administrator")
+        target.status = "blocked"
+        target.token_version = (target.token_version or 0) + 1
+    else:
+        target.status = "active"
+
+    db.commit()
+    db.refresh(target)
+    return {
+        "id":              target.id,
+        "name":            target.name,
+        "email":           target.email,
+        "provider":        target.provider,
+        "status":          target.status,
+        "is_system_admin": target.is_system_admin,
+        "created_at":      target.created_at,
     }
 
 
