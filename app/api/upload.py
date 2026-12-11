@@ -5,8 +5,11 @@ import logging
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
+from sqlalchemy.orm import Session
 
 from app.core.auth import get_current_user
+from app.core.rate_limit import db_check_rate_limit, UPLOAD_RATE_LIMIT, UPLOAD_RATE_WINDOW
+from app.db.dependencies import get_db
 from app.models.user import User
 from app.services import storage_service
 
@@ -95,7 +98,16 @@ async def upload_file(
     file: UploadFile = File(...),
     upload_type: Optional[str] = Query(None, alias="type"),
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
+    db_check_rate_limit(
+        db,
+        key=f"upload:user:{current_user.id}",
+        limit=UPLOAD_RATE_LIMIT,
+        window=UPLOAD_RATE_WINDOW,
+        detail="Upload rate limit exceeded. Please wait before uploading more files.",
+    )
+
     filename = file.filename or ""
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     content_type = file.content_type or ""

@@ -3,6 +3,7 @@ from typing import List, Optional
 from decimal import Decimal
 from datetime import datetime
 
+from app.core.validators import validate_http_url
 from app.schemas.category import CategoryResponse
 
 ALLOWED_STATUSES = {"pending", "active", "blocked"}
@@ -28,6 +29,15 @@ class OrganizationCreate(BaseModel):
     latitude: Optional[Decimal] = None
     longitude: Optional[Decimal] = None
     category_ids: List[int]
+
+    @field_validator(
+        "logo_url", "banner_url", "website",
+        "instagram_url", "facebook_url", "telegram_url",
+        "youtube_url", "tiktok_url", "whatsapp_url",
+    )
+    @classmethod
+    def validate_url_fields(cls, v):
+        return validate_http_url(v)
 
     @field_validator("category_ids")
     @classmethod
@@ -105,6 +115,15 @@ class OrganizationUpdate(BaseModel):
     trial_lesson_comment: Optional[str] = None
     category_ids: Optional[List[int]] = None
 
+    @field_validator(
+        "logo_url", "banner_url", "website",
+        "instagram_url", "facebook_url", "telegram_url",
+        "youtube_url", "tiktok_url", "whatsapp_url",
+    )
+    @classmethod
+    def validate_url_fields(cls, v):
+        return validate_http_url(v)
+
     @field_validator("category_ids")
     @classmethod
     def validate_category_ids(cls, v: Optional[List[int]]) -> Optional[List[int]]:
@@ -152,6 +171,15 @@ class AdminOrganizationCreate(BaseModel):
     verified: bool = False
     category_ids: List[int]
     owner_id: Optional[int] = None
+
+    @field_validator(
+        "logo_url", "banner_url", "website",
+        "instagram_url", "facebook_url", "telegram_url",
+        "youtube_url", "tiktok_url", "whatsapp_url",
+    )
+    @classmethod
+    def validate_url_fields(cls, v):
+        return validate_http_url(v)
 
     @field_validator("status")
     @classmethod

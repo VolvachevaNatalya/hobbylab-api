@@ -1,8 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 from typing import Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from app.core.auth import get_current_user
+from app.core.validators import validate_http_url
 from app.db.dependencies import get_db
 from app.models.device_token import DeviceToken
 from app.models.user import User
@@ -19,6 +20,11 @@ class UserUpdate(BaseModel):
     name: Optional[str] = None
     phone: Optional[str] = None
     avatar_url: Optional[str] = None
+
+    @field_validator("avatar_url")
+    @classmethod
+    def validate_avatar_url(cls, v):
+        return validate_http_url(v)
 
 
 class NotificationPreferencesResponse(BaseModel):

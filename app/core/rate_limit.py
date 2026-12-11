@@ -8,8 +8,14 @@ from sqlalchemy.orm import Session
 MESSAGE_RATE_LIMIT = 30
 MESSAGE_RATE_WINDOW = timedelta(minutes=1)
 
+UPLOAD_RATE_LIMIT = 20
+UPLOAD_RATE_WINDOW = timedelta(minutes=1)
+
+REVIEW_RATE_LIMIT = 5
+REVIEW_RATE_WINDOW = timedelta(hours=1)
+
 # Rows whose window_start is older than this are definitely expired for all
-# window sizes used by this app (longest is 15 min for login).
+# window sizes used by this app (longest is 1 hour for review rate limiting).
 _CLEANUP_OLDER_THAN = timedelta(hours=1)
 # Max rows deleted per cleanup call — keeps the DELETE O(batch) not O(table).
 _CLEANUP_BATCH = 200

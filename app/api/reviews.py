@@ -3,6 +3,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from typing import List, Optional
 
+from app.core.rate_limit import db_check_rate_limit, REVIEW_RATE_LIMIT, REVIEW_RATE_WINDOW
 from app.db.dependencies import get_db
 from app.models.review import Review
 from app.models.review_image import ReviewImage
@@ -34,6 +35,13 @@ def create_review(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
+    db_check_rate_limit(
+        db,
+        key=f"review:user:{current_user.id}",
+        limit=REVIEW_RATE_LIMIT,
+        window=REVIEW_RATE_WINDOW,
+        detail="Review rate limit exceeded. Please wait before submitting another review.",
+    )
 
     existing = db.query(Review).filter(
         Review.user_id == current_user.id,

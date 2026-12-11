@@ -1,6 +1,8 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Optional
 from datetime import datetime
+
+from app.core.validators import validate_http_url
 
 
 class ReviewCreate(BaseModel):
@@ -8,6 +10,13 @@ class ReviewCreate(BaseModel):
     rating: int = Field(ge=1, le=5)
     comment: Optional[str] = None
     photo_urls: Optional[List[str]] = None
+
+    @field_validator("photo_urls")
+    @classmethod
+    def validate_photo_urls(cls, v):
+        if v is None:
+            return v
+        return [validate_http_url(url) for url in v]
 
 
 class ReviewUpdate(BaseModel):
