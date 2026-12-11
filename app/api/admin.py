@@ -165,6 +165,7 @@ def _admin_org_dict(org: Organization, db: Session) -> dict:
         .all()
     )
     cats = _category_map([org.id], db).get(org.id, [])
+    city = _city_map([org.city_id], db).get(org.city_id)
     return {
         "id":           org.id,
         "name":         org.name,
@@ -183,6 +184,7 @@ def _admin_org_dict(org: Organization, db: Session) -> dict:
         "address":        org.address,
         "city":           org.city,
         "city_id":        org.city_id,
+        **_city_fields(city),
         "latitude":       float(org.latitude) if org.latitude is not None else None,
         "longitude":      float(org.longitude) if org.longitude is not None else None,
         "trial_lesson_available": org.trial_lesson_available,

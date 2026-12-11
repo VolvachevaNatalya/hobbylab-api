@@ -15,7 +15,8 @@ _EXPECTED_ORG_RESPONSE_FIELDS = {
     "email", "phone", "website",
     "instagram_url", "facebook_url", "telegram_url", "youtube_url",
     "tiktok_url", "whatsapp_url",
-    "address", "city", "city_id", "latitude", "longitude",
+    "address", "city", "city_id", "city_name_en", "city_name_he", "city_name_ru",
+    "latitude", "longitude",
     "trial_lesson_available", "trial_lesson_price", "trial_lesson_comment",
     "status", "verified", "created_at", "updated_at",
     "users", "categories",
@@ -438,6 +439,60 @@ def test_admin_org_get_city_id_preserved(client, db):
     data = resp.json()
     assert data["city_id"] == city.id
     assert data["city"] == "Tel Aviv"
+
+
+def test_admin_org_get_returns_city_names_when_city_set(client, db):
+    """GET /admin/organizations/{id} must return city_name_en/he/ru from the City record."""
+    from app.models.city import City as CityModel
+    admin = _make_user(db, "get_cname@x.com", is_system_admin=True)
+    cat = _make_category(db, "Cat")
+    city = CityModel(name_he="חיפה", name_en="Haifa", name_ru="Хайфа", is_active=True)
+    db.add(city)
+    db.commit()
+    db.refresh(city)
+    org = _make_org(db, name="CityNameGetOrg")
+    org.city_id = city.id
+    org.city = "Haifa"
+    db.commit()
+    resp = client.get(f"/admin/organizations/{org.id}", headers=_auth(admin.id))
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["city_name_en"] == "Haifa"
+    assert data["city_name_he"] == "חיפה"
+    assert data["city_name_ru"] == "Хайфа"
+
+
+def test_admin_org_get_city_names_null_without_city(client, db):
+    """city_name_en/he/ru are null when no city_id is set."""
+    admin = _make_user(db, "get_nocity@x.com", is_system_admin=True)
+    org = _make_org(db, name="NoCityNameOrg")
+    resp = client.get(f"/admin/organizations/{org.id}", headers=_auth(admin.id))
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["city_name_en"] is None
+    assert data["city_name_he"] is None
+    assert data["city_name_ru"] is None
+
+
+def test_admin_org_create_returns_city_names(client, db):
+    """POST /admin/organizations must return city_name_en/he/ru when city_id is supplied."""
+    from app.models.city import City as CityModel
+    admin = _make_user(db, "cr_cname@x.com", is_system_admin=True)
+    cat = _make_category(db, "Cat")
+    city = CityModel(name_he="ירושלים", name_en="Jerusalem", name_ru="Иерусалим", is_active=True)
+    db.add(city)
+    db.commit()
+    db.refresh(city)
+    resp = client.post("/admin/organizations",
+                       json={"name": "CityNameCreateOrg", "city_id": city.id,
+                             "category_ids": [cat.id]},
+                       headers=_auth(admin.id))
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["city_name_en"] == "Jerusalem"
+    assert data["city_name_he"] == "ירושלים"
+    assert data["city_name_ru"] == "Иерусалим"
+    assert data["city_id"] == city.id
 
 
 def test_admin_org_get_trial_lesson_values_preserved(client, db):
