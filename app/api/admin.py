@@ -36,6 +36,8 @@ from app.models.organization_category import OrganizationCategory
 from app.models.organization_user import OrganizationUser
 from app.models.payment import Payment
 from app.models.promotion import Promotion
+from app.models.review import Review
+from app.models.review_image import ReviewImage
 from app.models.subscription import Subscription
 from app.models.user import User
 from app.schemas.category import AdminCategoryUpdate, CategoryCreate
@@ -720,6 +722,82 @@ def admin_delete_category(
     db.delete(category)
     db.commit()
     return {"message": "Category deleted"}
+
+
+@router.get("/reviews")
+def admin_list_reviews(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    total = db.query(func.count(Review.id)).scalar()
+    reviews = (
+        db.query(Review)
+        .order_by(Review.created_at.desc(), Review.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    if not reviews:
+        return {"items": [], "total": total, "limit": limit, "offset": offset}
+
+    review_ids = [r.id for r in reviews]
+    user_ids = list({r.user_id for r in reviews})
+    org_ids = list({r.organization_id for r in reviews})
+
+    user_map = {
+        u.id: u
+        for u in db.query(User).filter(User.id.in_(user_ids)).all()
+    }
+    org_name_map = {
+        row.id: row.name
+        for row in db.query(Organization.id, Organization.name)
+                     .filter(Organization.id.in_(org_ids))
+                     .all()
+    }
+    images_by_review: dict = {}
+    for img in db.query(ReviewImage).filter(ReviewImage.review_id.in_(review_ids)).all():
+        images_by_review.setdefault(img.review_id, []).append(img.image_url)
+
+    items = []
+    for r in reviews:
+        user = user_map.get(r.user_id)
+        items.append({
+            "id":                r.id,
+            "user_id":           r.user_id,
+            "user_name":         user.name if user else None,
+            "user_email":        user.email if user else None,
+            "organization_id":   r.organization_id,
+            "organization_name": org_name_map.get(r.organization_id),
+            "rating":            r.rating,
+            "comment":           r.comment,
+            "status":            r.status,
+            "created_at":        r.created_at,
+            "images":            images_by_review.get(r.id, []),
+        })
+
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@router.delete("/reviews/{review_id}")
+def admin_delete_review(
+    review_id: int,
+    db: Session = Depends(get_db),
+):
+    review = db.query(Review).filter(Review.id == review_id).first()
+    if not review:
+        raise HTTPException(status_code=404, detail="Review not found")
+
+    # ReviewImage.review_id has ondelete=CASCADE in PostgreSQL, but SQLite does
+    # not enforce FK constraints, so delete junction rows explicitly.
+    db.query(ReviewImage).filter(ReviewImage.review_id == review_id).delete(
+        synchronize_session=False
+    )
+
+    db.delete(review)
+    db.commit()
+    return {"message": "Review deleted"}
 
 
 @router.get("/geocode-existing")
