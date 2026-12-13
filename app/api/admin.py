@@ -1,7 +1,7 @@
 import io
 import json
 import os
-from typing import Literal
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -724,20 +724,71 @@ def admin_delete_category(
     return {"message": "Category deleted"}
 
 
+_REVIEW_STATUSES = frozenset({"active", "pending", "rejected"})
+_REVIEW_SORT_VALUES = frozenset({"newest", "oldest", "rating_asc", "rating_desc"})
+
+
 @router.get("/reviews")
 def admin_list_reviews(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    search: Optional[str] = Query(default=None, max_length=200),
+    rating: Optional[int] = Query(default=None, ge=1, le=5),
+    status: Optional[str] = Query(default=None),
+    organization_id: Optional[int] = Query(default=None),
+    sort: str = Query(default="newest"),
     db: Session = Depends(get_db),
 ):
-    total = db.query(func.count(Review.id)).scalar()
-    reviews = (
+    if status is not None and status not in _REVIEW_STATUSES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"status must be one of {sorted(_REVIEW_STATUSES)}",
+        )
+    if sort not in _REVIEW_SORT_VALUES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"sort must be one of {sorted(_REVIEW_SORT_VALUES)}",
+        )
+
+    # Base query — INNER JOIN on non-nullable FKs; enables search across related fields.
+    query = (
         db.query(Review)
-        .order_by(Review.created_at.desc(), Review.id.desc())
-        .offset(offset)
-        .limit(limit)
-        .all()
+        .join(User, Review.user_id == User.id)
+        .join(Organization, Review.organization_id == Organization.id)
     )
+
+    if search:
+        term = f"%{search}%"
+        query = query.filter(
+            or_(
+                User.name.ilike(term),
+                User.email.ilike(term),
+                Organization.name.ilike(term),
+                Review.comment.ilike(term),
+            )
+        )
+
+    if rating is not None:
+        query = query.filter(Review.rating == rating)
+
+    if status is not None:
+        query = query.filter(Review.status == status)
+
+    if organization_id is not None:
+        query = query.filter(Review.organization_id == organization_id)
+
+    total = query.with_entities(func.count(Review.id)).scalar()
+
+    if sort == "oldest":
+        query = query.order_by(Review.created_at.asc(), Review.id.asc())
+    elif sort == "rating_asc":
+        query = query.order_by(Review.rating.asc(), Review.id.asc())
+    elif sort == "rating_desc":
+        query = query.order_by(Review.rating.desc(), Review.id.desc())
+    else:
+        query = query.order_by(Review.created_at.desc(), Review.id.desc())
+
+    reviews = query.offset(offset).limit(limit).all()
 
     if not reviews:
         return {"items": [], "total": total, "limit": limit, "offset": offset}
